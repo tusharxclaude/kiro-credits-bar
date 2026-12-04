@@ -57,6 +57,7 @@ pub struct TrendPoint {
     pub date: NaiveDate,
     pub used: f64,
     pub budget: f64,
+    pub pace: Pace,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -170,10 +171,14 @@ impl Ledger {
         self.days
             .iter()
             .filter(|(_, r)| r.reset_on == reset_on)
-            .map(|(date, r)| TrendPoint {
-                date: *date,
-                used: r.used(),
-                budget: r.budget,
+            .map(|(date, r)| {
+                let used = r.used();
+                TrendPoint {
+                    date: *date,
+                    used,
+                    budget: r.budget,
+                    pace: budget::pace(used, r.budget),
+                }
             })
             .collect()
     }

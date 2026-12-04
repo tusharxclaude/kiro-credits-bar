@@ -8,6 +8,31 @@ const invoke = tauri.core.invoke;
 const WEEKDAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 const $ = (id) => document.getElementById(id);
 
+function formatError(err) {
+  if (err instanceof Error) return err.stack || err.message;
+  if (typeof err === "string") return err;
+  try { return JSON.stringify(err); } catch { return String(err); }
+}
+
+function reportError(context, err) {
+  const message = `${context}: ${formatError(err)}`;
+  console.error(message);
+  try {
+    invoke("log_frontend", { level: "error", message }).catch(() => {});
+  } catch {
+    // Ignore logging failures to avoid recursive error loops.
+  }
+}
+
+window.addEventListener("error", (event) => {
+  const loc = event.filename ? ` (${event.filename}:${event.lineno}:${event.colno})` : "";
+  reportError("uncaught error" + loc, event.error || event.message);
+});
+
+window.addEventListener("unhandledrejection", (event) => {
+  reportError("unhandled rejection", event.reason);
+});
+
 let snap = null;
 
 const fmt = (n) => Math.round(n).toLocaleString();
@@ -143,56 +168,16 @@ function renderCycle(s) {
   if (v) plan.textContent = v.plan;
 }
 
-function renderTrend(s) {
-  const box = $("trend");
-  box.replaceChildren();
-  const pts = s.trend;
-  if (!pts.length) {
-    box.append(el("div", { class: "empty" }, "The chart fills in as the app records each day."));
-    return;
-  }
-  const W = 330, H = 120, padL = 4, padR = 4, padT = 8, padB = 18;
-  const maxV = Math.max(10, ...pts.map((p) => Math.max(p.used, p.budget))) * 1.1;
-  const slot = (W - padL - padR) / Math.max(pts.length, 7);
-  const y = (val) => H - padB - (val / maxV) * (H - padT - padB);
-  const ns = "http://www.w3.org/2000/svg";
-  const svg = document.createElementNS(ns, "svg");
-  svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
-  svg.setAttribute("role", "img");
-  svg.setAttribute("aria-label", "Credits used each day compared with the daily budget");
-  const add = (tag, attrs, text) => {
-    const e = document.createElementNS(ns, tag);
-    for (const [k, v] of Object.entries(attrs)) e.setAttribute(k, v);
-    if (text) e.textContent = text;
-    svg.append(e);
-    return e;
-  };
-  add("line", { x1: padL, x2: W - padR, y1: H - padB, y2: H - padB, stroke: "currentColor", "stroke-opacity": ".25" });
-  let path = "";
-  pts.forEach((p, i) => {
-    const x = padL + i * slot;
-    const bw = Math.max(4, slot * 0.6);
-    const top = y(p.used);
-    const over = p.budget > 0 ? p.used > p.budget : p.used > 0;
-    const bar = add("rect", {
-      x: x + (slot - bw) / 2, y: top, width: bw, height: Math.max(0, H - padB - top), rx: 2,
-      fill: over ? "var(--red)" : "var(--brand)", "fill-opacity": ".85",
-    });
-    const t = document.createElementNS(ns, "title");
-    t.textContent = `${dayLabel(p.date)}: used ${fmt(p.used)}, budget ${fmt(p.budget)}`;
-    bar.append(t);
-    const cx = x + slot / 2;
-    if (pts.length === 1) {
-      add("circle", { cx, cy: y(p.budget), r: 2.5, fill: "currentColor", "fill-opacity": ".6" });
-    }
-    path += `${i === 0 ? "M" : "L"}${cx.toFixed(1)},${y(p.budget).toFixed(1)} `;
-    if (pts.length <= 12 || i % 2 === 0) {
-      add("text", { x: cx, y: H - 4, "text-anchor": "middle", "font-size": "9", fill: "currentColor", "fill-opacity": ".6" },
-        String(parseDate(p.date).getDate()));
-    }
-  });
-  add("path", { d: path, fill: "none", stroke: "currentColor", "stroke-opacity": ".6", "stroke-width": "1.6", "stroke-dasharray": "3 2" });
-  box.append(svg);
+function usageBar(point) {
+  const track = el("span", { class: point ? "day-bar" : "day-bar empty", "aria-hidden": "true" });
+  if (!point) return track;
+  const pct = point.budget > 0 ? (point.used / point.budget) * 100 : point.used > 0 ? 140 : 0;
+  const width = point.used > 0 ? Math.max(8, Math.min(100, pct)) : 0;
+  const paceClass = { OnTrack: "pace-ok", Ahead: "pace-over", WellAhead: "pace-way-over" }[point.pace] || "pace-ok";
+  const fill = el("span", { class: "day-bar-fill " + paceClass });
+  fill.style.width = width + "%";
+  track.append(fill);
+  return track;
 }
 
 function renderCalendar(s) {
@@ -208,16 +193,32 @@ function renderCalendar(s) {
   grid.style.display = "";
   for (let i = 0; i < s.calendar[0].weekday; i++) grid.append(el("span", { class: "day blank" }, "."));
   const workingWeekdays = new Set(s.settings.schedule.working_weekdays);
+  const trendByDate = new Map(s.trend.map((p) => [p.date, p]));
   for (const c of s.calendar) {
     const day = parseDate(c.date).getDate();
-    const togglable = workingWeekdays.has(c.weekday);
-    const cls = ["day", c.working ? "work" : "off", c.leave ? "leave" : "", c.date === s.today ? "today" : ""].join(" ");
-    const label = `${dayLabel(c.date)}: ${c.leave ? "leave" : c.working ? "working day" : "day off"}`;
-    if (togglable) {
-      grid.append(el("button", { class: cls, title: label, "aria-label": label, "aria-pressed": String(c.leave), onclick: () => toggleLeave(c.date) }, String(day)));
-    } else {
-      grid.append(el("span", { class: cls, title: label, "aria-label": label }, String(day)));
+    const isPast = c.date < s.today;
+    const point = trendByDate.get(c.date);
+    const togglable = !isPast && workingWeekdays.has(c.weekday);
+    const cls = [
+      "day",
+      c.working ? "work" : "off",
+      c.leave ? "leave" : "",
+      isPast ? "past" : "",
+      point ? "has-usage" : "",
+      c.date === s.today ? "today" : "",
+    ].filter(Boolean).join(" ");
+    let label = `${dayLabel(c.date)}: ${c.leave ? "leave" : c.working ? "working day" : "day off"}`;
+    if (point) {
+      const pctText = point.budget > 0
+        ? `${Math.round((point.used / point.budget) * 100)}%`
+        : point.used > 0 ? "day off usage" : "0%";
+      label += ` · used ${fmt(point.used)} / ${fmt(point.budget)} (${pctText})`;
     }
+    const cell = togglable
+      ? el("button", { class: cls, title: label, "aria-label": label, "aria-pressed": String(c.leave), onclick: () => toggleLeave(c.date) })
+      : el("span", { class: cls, title: label, "aria-label": label });
+    cell.append(el("span", { class: "day-num" }, String(day)), usageBar(point));
+    grid.append(cell);
   }
 }
 
@@ -275,7 +276,6 @@ function render(s) {
   renderBanner(s);
   renderHero(s);
   renderStats(s);
-  renderTrend(s);
   renderCalendar(s);
   renderSettings(s);
   renderFreshness();
@@ -293,7 +293,10 @@ invoke("autostart_enabled").then((enabled) => {
   autostart.checked = enabled;
   autostart.disabled = false;
   $("autostart-status").textContent = "You can change this anytime.";
-}).catch((e) => { $("autostart-status").textContent = "Login setting unavailable: " + e; });
+}).catch((e) => {
+  reportError("autostart_enabled", e);
+  $("autostart-status").textContent = "Login setting unavailable: " + e;
+});
 autostart.addEventListener("change", async () => {
   const wanted = autostart.checked;
   autostart.disabled = true;
@@ -301,6 +304,7 @@ autostart.addEventListener("change", async () => {
     autostart.checked = await invoke("set_autostart", {enabled: wanted});
     $("autostart-status").textContent = autostart.checked ? "Will start at your next login." : "Automatic launch is off.";
   } catch (e) {
+    reportError("set_autostart", e);
     autostart.checked = !wanted;
     $("autostart-status").textContent = "Could not change login setting: " + e;
   } finally { autostart.disabled = false; }
@@ -312,6 +316,7 @@ async function run(promise) {
   try {
     render(await promise);
   } catch (e) {
+    reportError("command failed", e);
     $("banner").hidden = false;
     $("banner").className = "banner halted";
     $("banner").textContent = "Something went wrong: " + e;
@@ -321,8 +326,8 @@ async function run(promise) {
 }
 
 $("btn-refresh").addEventListener("click", () => run(invoke("refresh")));
-$("btn-close").addEventListener("click", () => invoke("hide_panel"));
-$("btn-quit").addEventListener("click", () => invoke("quit_app"));
+$("btn-close").addEventListener("click", () => invoke("hide_panel").catch((e) => reportError("hide_panel", e)));
+$("btn-quit").addEventListener("click", () => invoke("quit_app").catch((e) => reportError("quit_app", e)));
 $("btn-setup-done").addEventListener("click", () =>
   saveSchedule(pickedWeekdays($("setup-weekdays")), snap.settings.schedule.leave_days, true));
 $("btn-cli-save").addEventListener("click", () => run(invoke("set_cli_path", { path: $("cli-path").value })));
@@ -335,6 +340,15 @@ $("btn-manual").addEventListener("click", () => {
     return;
   }
   run(invoke("manual_entry", { entry: { reset_on: resetOn, allowance, remaining } }));
+});
+$("btn-open-logs").addEventListener("click", async () => {
+  try {
+    const dir = await invoke("open_logs_dir");
+    $("logs-status").textContent = "Opened " + dir;
+  } catch (e) {
+    reportError("open_logs_dir", e);
+    $("logs-status").textContent = "Could not open logs folder: " + e;
+  }
 });
 
 // Keep navigation independent of live snapshots, so polling never changes the page.
@@ -363,5 +377,10 @@ tabs.forEach((tab, index) => {
 });
 
 // Live updates pushed from the Rust poller.
-tauri.event.listen("state", (e) => render(e.payload));
-invoke("get_state").then(render);
+tauri.event.listen("state", (e) => render(e.payload)).catch((e) => reportError("listen(state)", e));
+invoke("get_state").then(render).catch((e) => {
+  reportError("get_state", e);
+  $("banner").hidden = false;
+  $("banner").className = "banner halted";
+  $("banner").textContent = "Could not load initial state: " + e;
+});

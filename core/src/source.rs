@@ -11,6 +11,18 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+const MAX_LOG_SNIPPET: usize = 1000;
+
+fn snippet(s: &str) -> String {
+    let trimmed = s.trim();
+    if trimmed.chars().count() <= MAX_LOG_SNIPPET {
+        trimmed.to_string()
+    } else {
+        let head: String = trimmed.chars().take(MAX_LOG_SNIPPET).collect();
+        format!("{head}… [truncated, {} bytes total]", s.len())
+    }
+}
+
 /// The exact arguments. Do not change without re-reading ADR 0001.
 pub const USAGE_ARGS: [&str; 4] = ["chat", "--v2", "--no-interactive", "/usage"];
 
@@ -44,13 +56,22 @@ impl CliSource {
 
 impl UsageSource for CliSource {
     fn read(&mut self) -> Result<String, SourceError> {
+        let started = Instant::now();
+        log::debug!(
+            "spawning kiro-cli: {} {:?}",
+            self.program.display(),
+            USAGE_ARGS
+        );
         let mut child = Command::new(&self.program)
             .args(USAGE_ARGS)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .map_err(|e| SourceError::NotInstalled(e.to_string()))?;
+            .map_err(|e| {
+                log::warn!("failed to spawn {}: {e}", self.program.display());
+                SourceError::NotInstalled(e.to_string())
+            })?;
 
         // Drain both pipes on threads so a full pipe can never stall the child.
         let mut out = child.stdout.take().expect("piped");
@@ -66,26 +87,43 @@ impl UsageSource for CliSource {
             s
         });
 
-        let deadline = Instant::now() + self.timeout;
+        let deadline = started + self.timeout;
         let status = loop {
             match child.try_wait() {
                 Ok(Some(status)) => break status,
                 Ok(None) if Instant::now() >= deadline => {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    log::error!(
+                        "kiro-cli timed out after {}s; killing process",
+                        self.timeout.as_secs()
+                    );
+                    if let Err(e) = child.kill() {
+                        log::warn!("failed to kill timed-out kiro-cli: {e}");
+                    }
+                    if let Err(e) = child.wait() {
+                        log::warn!("failed to reap timed-out kiro-cli: {e}");
+                    }
                     return Err(SourceError::Failed(format!(
                         "timed out after {}s",
                         self.timeout.as_secs()
                     )));
                 }
                 Ok(None) => std::thread::sleep(Duration::from_millis(50)),
-                Err(e) => return Err(SourceError::Failed(e.to_string())),
+                Err(e) => {
+                    log::error!("error waiting for kiro-cli: {e}");
+                    return Err(SourceError::Failed(e.to_string()));
+                }
             }
         };
 
+        let elapsed_ms = started.elapsed().as_millis();
         let stdout = out_t.join().unwrap_or_default();
         let stderr = err_t.join().unwrap_or_default();
         if !status.success() {
+            log::warn!(
+                "kiro-cli exited with {status} in {elapsed_ms}ms | stderr={:?} | stdout={:?}",
+                snippet(&stderr),
+                snippet(&stdout)
+            );
             let hint = stderr
                 .lines()
                 .chain(stdout.lines())
@@ -95,6 +133,11 @@ impl UsageSource for CliSource {
                 hint.map(|h| format!(": {}", h.trim())).unwrap_or_default()
             )));
         }
+        log::debug!(
+            "kiro-cli succeeded in {elapsed_ms}ms ({} bytes stdout, {} bytes stderr)",
+            stdout.len(),
+            stderr.len()
+        );
         Ok(stdout)
     }
 }
@@ -134,12 +177,14 @@ impl<S: UsageSource> Poller<S> {
 
     /// The user pressed Resume after fixing the cause.
     pub fn resume(&mut self) {
+        log::info!("resuming poller (previous halt: {:?})", self.halted);
         self.halted = None;
     }
 
     pub fn poll(&mut self) -> PollOutcome {
         if let Some(reason) = &self.halted {
             // Do not touch the CLI at all while halted.
+            log::debug!("poll skipped: poller is halted ({reason})");
             return PollOutcome::Halted(reason.clone());
         }
         let text = match self.source.read() {
@@ -149,11 +194,18 @@ impl<S: UsageSource> Poller<S> {
         };
         match parse_usage(&text) {
             Ok(reading) => PollOutcome::Reading(reading),
-            Err(e) => self.halt(e.to_string()),
+            Err(e) => {
+                log::error!(
+                    "failed to parse kiro-cli /usage output: {e} | raw stdout={:?}",
+                    snippet(&text)
+                );
+                self.halt(e.to_string())
+            }
         }
     }
 
     fn halt(&mut self, reason: String) -> PollOutcome {
+        log::error!("halting poller: {reason}");
         self.halted = Some(reason.clone());
         PollOutcome::Halted(reason)
     }

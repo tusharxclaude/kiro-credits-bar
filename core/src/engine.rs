@@ -131,14 +131,27 @@ impl<S: UsageSource> Engine<S> {
     pub fn tick(&mut self, today: NaiveDate) -> Update {
         match self.poller.poll() {
             PollOutcome::Reading(reading) => {
+                log::info!(
+                    "poll reading: plan={} used={:.2}/{:.2} reset_on={}",
+                    reading.plan,
+                    reading.used,
+                    reading.total,
+                    reading.reset_on
+                );
                 self.notice = None;
                 self.manual = false;
                 self.ledger.record(today, &reading, &self.settings.schedule);
                 self.ledger.checked(today, Utc::now());
                 self.last_reading = Some(reading);
             }
-            PollOutcome::Unavailable(why) => self.notice = Some(Notice::Unavailable(why)),
-            PollOutcome::Halted(why) => self.notice = Some(Notice::Halted(why)),
+            PollOutcome::Unavailable(why) => {
+                log::warn!("poll unavailable: {why}");
+                self.notice = Some(Notice::Unavailable(why));
+            }
+            PollOutcome::Halted(why) => {
+                log::warn!("poll halted: {why}");
+                self.notice = Some(Notice::Halted(why));
+            }
         }
         self.update(today)
     }
@@ -153,6 +166,10 @@ impl<S: UsageSource> Engine<S> {
     pub fn apply_manual(&mut self, today: NaiveDate, entry: ManualEntry) -> Update {
         let allowance = entry.allowance.max(1.0);
         let remaining = entry.remaining.clamp(0.0, allowance);
+        log::info!(
+            "manual entry applied: allowance={allowance:.2} remaining={remaining:.2} reset_on={}",
+            entry.reset_on
+        );
         self.last_reading = Some(UsageReading {
             plan: "MANUAL ENTRY".into(),
             reset_on: entry.reset_on,
@@ -175,12 +192,18 @@ impl<S: UsageSource> Engine<S> {
         schedule: Schedule,
         setup_done: bool,
     ) -> Update {
+        log::info!(
+            "schedule updated: working_weekdays={:?} leave_days={} setup_done={setup_done}",
+            schedule.working_weekdays,
+            schedule.leave_days.len()
+        );
         self.settings.schedule = schedule;
         self.settings.setup_done = setup_done;
         self.update(today)
     }
 
     pub fn set_cli_path(&mut self, path: Option<String>) {
+        log::info!("cli_path updated: {:?}", path);
         self.settings.cli_path = path;
     }
 
@@ -208,10 +231,14 @@ impl<S: UsageSource> Engine<S> {
         };
 
         let (trend, calendar) = match &view {
-            Some(v) => (
-                self.ledger.trend(v.reset_on),
-                calendar(today, v.reset_on, &self.settings.schedule),
-            ),
+            Some(v) => {
+                let trend = self.ledger.trend(v.reset_on);
+                let cal_start = trend.first().map(|p| p.date.min(today)).unwrap_or(today);
+                (
+                    trend,
+                    calendar(cal_start, v.reset_on, &self.settings.schedule),
+                )
+            }
             None => (Vec::new(), Vec::new()),
         };
         let tray = tray_state(view.as_ref(), self.notice.as_ref(), self.manual);
@@ -232,10 +259,10 @@ impl<S: UsageSource> Engine<S> {
     }
 }
 
-/// Days from `today` up to (not including) `reset_on`.
-pub fn calendar(today: NaiveDate, reset_on: NaiveDate, schedule: &Schedule) -> Vec<CalendarDay> {
+/// Days from `start` up to (not including) `reset_on`.
+pub fn calendar(start: NaiveDate, reset_on: NaiveDate, schedule: &Schedule) -> Vec<CalendarDay> {
     let mut days = Vec::new();
-    let mut day = today;
+    let mut day = start;
     while day < reset_on && days.len() < 400 {
         days.push(CalendarDay {
             date: day,
@@ -551,5 +578,24 @@ mod tests {
         assert_eq!(s, Settings::default());
         let s: Settings = serde_json::from_str(r#"{"setup_done":true}"#).unwrap();
         assert!(s.setup_done);
+    }
+
+    #[test]
+    fn calendar_includes_past_recorded_days_of_the_current_cycle() {
+        let mut r = rig();
+        r.used.set(0.0);
+        r.engine.tick(d(2026, 11, 10)); // budget = 2000 / 15 = 133.3
+        r.used.set(150.0); // 112.5% -> Ahead
+        r.engine.tick(d(2026, 11, 10));
+        r.engine.tick(d(2026, 11, 11)); // opening = 1850
+        r.used.set(350.0); // +200 -> WellAhead
+        r.engine.tick(d(2026, 11, 11));
+        let u = r.engine.tick(d(2026, 11, 12)); // 0 used today -> OnTrack
+        assert_eq!(u.snapshot.calendar.first().unwrap().date, d(2026, 11, 10));
+        assert_eq!(u.snapshot.calendar.last().unwrap().date, d(2026, 11, 30));
+        assert_eq!(u.snapshot.trend.len(), 3);
+        assert_eq!(u.snapshot.trend[0].pace, Pace::Ahead);
+        assert_eq!(u.snapshot.trend[1].pace, Pace::WellAhead);
+        assert_eq!(u.snapshot.trend[2].pace, Pace::OnTrack);
     }
 }

@@ -12,6 +12,7 @@
   const iso = (d) => d.toISOString().slice(0, 10);
   const addDays = (d, n) => new Date(d.getTime() + n * 86400000);
 
+  const cycleStart = new Date("2026-11-02T12:00:00Z");
   const today = new Date("2026-11-12T12:00:00Z");
   const reset = new Date("2026-12-01T12:00:00Z");
   const leave = new Set(["2026-11-17"]);
@@ -19,9 +20,15 @@
   let autostart = false;
   let setupDone = mode !== "setup";
 
+  function paceOf(u, b) {
+    if (b <= 0) return u > 0 ? "WellAhead" : "OnTrack";
+    const r = u / b;
+    return r > 1.2 ? "WellAhead" : r > 1 ? "Ahead" : "OnTrack";
+  }
+
   function calendar() {
     const out = [];
-    for (let d = today; d < reset; d = addDays(d, 1)) {
+    for (let d = cycleStart; d < reset; d = addDays(d, 1)) {
       const wd = (d.getUTCDay() + 6) % 7;
       const date = iso(d);
       out.push({ date, weekday: wd, working: weekdays.includes(wd) && !leave.has(date), leave: leave.has(date) });
@@ -31,17 +38,17 @@
 
   function build() {
     const cal = calendar();
-    const workingLeft = cal.filter((c) => c.working).length;
+    const todayIso = iso(today);
+    const workingLeft = cal.filter((c) => c.date >= todayIso && c.working).length;
     const opening = 1650.1;
     const used = { over: 190, dayoff: 30 }[mode] ?? 63;
     const budget = mode === "dayoff" ? 0 : opening / Math.max(workingLeft, 1);
-    const ratio = budget > 0 ? used / budget : used > 0 ? 9 : 0;
-    const pace = ratio > 1.2 ? "WellAhead" : ratio > 1 ? "Ahead" : "OnTrack";
+    const pace = paceOf(used, budget);
     const trend = [
       ["2026-11-02", 118, 100], ["2026-11-03", 82, 104], ["2026-11-04", 140, 103],
       ["2026-11-05", 95, 108], ["2026-11-06", 60, 107], ["2026-11-09", 120, 110],
       ["2026-11-10", 30, 114], ["2026-11-11", 90, 120], ["2026-11-12", used, budget],
-    ].map(([date, u, b]) => ({ date, used: u, budget: b }));
+    ].map(([date, u, b]) => ({ date, used: u, budget: b, pace: paceOf(u, b) }));
     return {
       today: iso(today),
       last_checked_at: mode === "nodata" ? null : new Date().toISOString(),
@@ -74,6 +81,8 @@
     },
     hide_panel: () => {},
     quit_app: () => {},
+    log_frontend: () => {},
+    open_logs_dir: () => "/tmp/kiro-credits-bar-logs",
   };
 
   window.__TAURI__ = {

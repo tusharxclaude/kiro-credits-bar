@@ -122,28 +122,37 @@ button.link { border: 0; background: none; color: var(--muted); padding: 2px 4px
 .stat b { display: block; font-size: 17px; font-variant-numeric: tabular-nums; }
 .stat span { font-size: 11px; color: var(--muted); }
 
-/* Trend */
-#trend svg { width: 100%; height: 120px; display: block; }
-#trend .empty { color: var(--muted); font-size: 12px; padding: 14px 0; text-align: center; }
-.legend { font-size: 11px; color: var(--muted); display: flex; align-items: center; gap: 6px; margin-top: 4px; }
-.sw { display: inline-block; width: 10px; height: 10px; border-radius: 2px; }
-.bar-sw { background: var(--brand); opacity: .85; }
-.line-sw { background: var(--text); opacity: .6; height: 2px; margin-left: 8px; }
-
 /* Calendar */
 .cal-head, .cal { display: grid; grid-template-columns: repeat(7, 1fr); gap: 4px; }
 .cal-head span { text-align: center; font-size: 10.5px; color: var(--muted); }
 .cal { margin-top: 4px; }
 .day {
-  padding: 6px 0; border-radius: 8px; text-align: center; font-size: 12px;
-  border: 1px solid transparent; background: transparent; color: var(--text);
-  font-variant-numeric: tabular-nums;
+  display: flex; flex-direction: column; align-items: center; justify-content: space-between;
+  gap: 4px; padding: 6px 4px 5px; min-height: 38px; border-radius: 8px;
+  text-align: center; font-size: 12px; border: 1px solid transparent;
+  background: transparent; color: var(--text); font-variant-numeric: tabular-nums;
 }
+.day-num { line-height: 1.1; }
+.day-bar {
+  width: 100%; height: 4px; border-radius: 999px;
+  background: var(--line); overflow: hidden;
+}
+.day-bar.empty { background: transparent; }
+.day-bar-fill { display: block; height: 100%; border-radius: 999px; }
+.day-bar-fill.pace-ok { background: var(--green); }
+.day-bar-fill.pace-over { background: var(--amber); }
+.day-bar-fill.pace-way-over { background: var(--red); }
 .day.off { background: var(--off); color: var(--muted); cursor: default; }
-.day.work:hover { border-color: var(--accent); }
+.day.past { cursor: default; }
+.day.past:not(.has-usage) { color: var(--muted); }
+.day.work:not(.past):hover { border-color: var(--accent); }
 .day.leave { background: var(--leave); border-color: var(--amber); }
 .day.today { font-weight: 700; box-shadow: inset 0 0 0 1.5px var(--accent); }
 .day.blank { visibility: hidden; }
+.bar-key { display: inline-block; width: 10px; height: 4px; border-radius: 999px; vertical-align: middle; margin-right: 4px; }
+.bar-key.ok { background: var(--green); }
+.bar-key.over { background: var(--amber); }
+.bar-key.way-over { background: var(--red); }
 
 /* Settings & manual */
 details summary { cursor: pointer; font-weight: 600; font-size: 13px; }
@@ -173,7 +182,7 @@ main { height: 100dvh; padding: 20px 18px 10px; gap: 0; overflow: hidden; }
 h1 { font-size: 15px; letter-spacing: -.025em; }
 .top-actions { flex-wrap: wrap; justify-content: flex-end; max-width: 145px; }
 .chip { font-size: 9px; letter-spacing: .025em; }
-.tabs { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); border-bottom: 1px solid var(--line); flex-shrink: 0; }
+.tabs { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); border-bottom: 1px solid var(--line); flex-shrink: 0; }
 .tabs button { position: relative; border: 0; border-radius: 6px 6px 0 0; background: transparent; color: var(--muted); display: flex; flex-direction: column; align-items: center; gap: 6px; padding: 10px 2px 13px; font-size: 11px; transition: color .15s, background .15s; }
 .tabs svg { width: 19px; height: 19px; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
 .tabs button:hover { background: var(--off); color: var(--text); }
@@ -199,13 +208,10 @@ h1 { font-size: 15px; letter-spacing: -.025em; }
 .stat span { font-size: 12px; }
 .page-note { color: var(--muted); font-size: 11px; line-height: 1.65; margin: 16px 0 0; }
 .chart-heading { margin: 0 0 16px; font-size: 12px; text-transform: none; letter-spacing: 0; color: var(--text); }
-#trend svg { height: auto; min-height: 150px; }
-.legend { margin-top: 14px; }
-.day { padding: 10px 0; }
 .schedule-week h3 { margin-top: 0; }
 .weekdays { gap: 5px; }
 .weekdays label { padding: 5px; font-size: 11px; }
-.calendar-key { display: flex; gap: 16px; font-size: 10px; color: var(--muted); }
+.calendar-key { display: flex; flex-wrap: wrap; gap: 8px 12px; margin-top: 12px; font-size: 10.5px; color: var(--muted); }
 #settings h3:first-child { margin-top: 0; }
 .banner, #setup { margin-top: 16px; }
 #setup h2 { line-height: 1.5; }
