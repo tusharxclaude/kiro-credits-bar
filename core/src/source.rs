@@ -2,16 +2,25 @@
 //!
 //! The command is pinned to `--v2`: on the V3 engine, `/usage` in headless mode is
 //! sent to the AI model as a prompt and costs credits. So any surprise (output that
-//! does not parse, a timeout, a non-zero exit) halts polling. It is never retried
+//! does not parse, a non-zero exit) halts polling. It is never retried
 //! automatically; the user must resume.
+//!
+//! One exception: a timeout that produced no output at all. That is what a stalled
+//! network after a Mac sleep/wake looks like, and with `--v2` pinned it cannot have
+//! reached the model (the model path prints something). Such a timeout is retried on
+//! the next poll, and only [`MAX_CONSECUTIVE_TIMEOUTS`] in a row halt.
 
 use crate::usage::{parse_usage, UsageReading};
 use std::io::Read;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const MAX_LOG_SNIPPET: usize = 1000;
+
+/// Silent timeouts in a row before the poller gives up and halts.
+pub const MAX_CONSECUTIVE_TIMEOUTS: u32 = 3;
 
 fn snippet(s: &str) -> String {
     let trimmed = s.trim();
@@ -23,6 +32,45 @@ fn snippet(s: &str) -> String {
     }
 }
 
+fn snapshot(buf: &Mutex<String>) -> String {
+    buf.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// Reads `pipe` to EOF on a thread, appending to `buf` as data arrives.
+fn drain(
+    mut pipe: impl Read + Send + 'static,
+    buf: Arc<Mutex<String>>,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        let mut chunk = [0u8; 4096];
+        let mut pending: Vec<u8> = Vec::new();
+        loop {
+            match pipe.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    pending.extend_from_slice(&chunk[..n]);
+                    // Keep an incomplete UTF-8 tail for the next read.
+                    let valid = match std::str::from_utf8(&pending) {
+                        Ok(_) => pending.len(),
+                        Err(e) => e.valid_up_to(),
+                    };
+                    let text = String::from_utf8_lossy(&pending[..valid]).into_owned();
+                    buf.lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push_str(&text);
+                    pending.drain(..valid);
+                }
+            }
+        }
+        if !pending.is_empty() {
+            let text = String::from_utf8_lossy(&pending).into_owned();
+            buf.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push_str(&text);
+        }
+    })
+}
+
 /// The exact arguments. Do not change without re-reading ADR 0001.
 pub const USAGE_ARGS: [&str; 4] = ["chat", "--v2", "--no-interactive", "/usage"];
 
@@ -30,8 +78,12 @@ pub const USAGE_ARGS: [&str; 4] = ["chat", "--v2", "--no-interactive", "/usage"]
 pub enum SourceError {
     /// The CLI could not be started at all (not installed, not on PATH). Safe to retry.
     NotInstalled(String),
-    /// The CLI ran but misbehaved: timeout, non-zero exit. Might have reached the model.
+    /// The CLI ran but misbehaved: non-zero exit, or a timeout that had already printed
+    /// something. Might have reached the model.
     Failed(String),
+    /// The CLI hung and was killed without printing anything, e.g. a stalled network
+    /// after sleep/wake. Retried a few times before it halts.
+    TimedOut(String),
 }
 
 /// Something that can produce the raw text of `/usage`.
@@ -73,19 +125,13 @@ impl UsageSource for CliSource {
                 SourceError::NotInstalled(e.to_string())
             })?;
 
-        // Drain both pipes on threads so a full pipe can never stall the child.
-        let mut out = child.stdout.take().expect("piped");
-        let mut err = child.stderr.take().expect("piped");
-        let out_t = std::thread::spawn(move || {
-            let mut s = String::new();
-            let _ = out.read_to_string(&mut s);
-            s
-        });
-        let err_t = std::thread::spawn(move || {
-            let mut s = String::new();
-            let _ = err.read_to_string(&mut s);
-            s
-        });
+        // Drain both pipes on threads so a full pipe can never stall the child. They append
+        // to shared buffers so a timeout can look at what was printed without waiting for
+        // the pipes to close (a grandchild may keep them open after the kill).
+        let out_buf = Arc::new(Mutex::new(String::new()));
+        let err_buf = Arc::new(Mutex::new(String::new()));
+        let out_t = drain(child.stdout.take().expect("piped"), out_buf.clone());
+        let err_t = drain(child.stderr.take().expect("piped"), err_buf.clone());
 
         let deadline = started + self.timeout;
         let status = loop {
@@ -102,10 +148,15 @@ impl UsageSource for CliSource {
                     if let Err(e) = child.wait() {
                         log::warn!("failed to reap timed-out kiro-cli: {e}");
                     }
-                    return Err(SourceError::Failed(format!(
-                        "timed out after {}s",
-                        self.timeout.as_secs()
-                    )));
+                    let stdout = snapshot(&out_buf);
+                    let stderr = snapshot(&err_buf);
+                    let msg = format!("timed out after {}s", self.timeout.as_secs());
+                    if stdout.trim().is_empty() {
+                        log::warn!("{msg} with no output | stderr={:?}", snippet(&stderr));
+                        return Err(SourceError::TimedOut(msg));
+                    }
+                    log::error!("{msg} after printing | stdout={:?}", snippet(&stdout));
+                    return Err(SourceError::Failed(msg));
                 }
                 Ok(None) => std::thread::sleep(Duration::from_millis(50)),
                 Err(e) => {
@@ -116,8 +167,11 @@ impl UsageSource for CliSource {
         };
 
         let elapsed_ms = started.elapsed().as_millis();
-        let stdout = out_t.join().unwrap_or_default();
-        let stderr = err_t.join().unwrap_or_default();
+        // The child exited, so both pipes reach EOF and the readers finish.
+        let _ = out_t.join();
+        let _ = err_t.join();
+        let stdout = snapshot(&out_buf);
+        let stderr = snapshot(&err_buf);
         if !status.success() {
             log::warn!(
                 "kiro-cli exited with {status} in {elapsed_ms}ms | stderr={:?} | stdout={:?}",
@@ -156,6 +210,7 @@ pub enum PollOutcome {
 pub struct Poller<S: UsageSource> {
     source: S,
     halted: Option<String>,
+    consecutive_timeouts: u32,
 }
 
 impl<S: UsageSource> Poller<S> {
@@ -163,6 +218,7 @@ impl<S: UsageSource> Poller<S> {
         Poller {
             source,
             halted: None,
+            consecutive_timeouts: 0,
         }
     }
 
@@ -179,6 +235,7 @@ impl<S: UsageSource> Poller<S> {
     pub fn resume(&mut self) {
         log::info!("resuming poller (previous halt: {:?})", self.halted);
         self.halted = None;
+        self.consecutive_timeouts = 0;
     }
 
     pub fn poll(&mut self) -> PollOutcome {
@@ -191,7 +248,24 @@ impl<S: UsageSource> Poller<S> {
             Ok(t) => t,
             Err(SourceError::NotInstalled(why)) => return PollOutcome::Unavailable(why),
             Err(SourceError::Failed(why)) => return self.halt(format!("kiro-cli failed: {why}")),
+            Err(SourceError::TimedOut(why)) => {
+                self.consecutive_timeouts += 1;
+                if self.consecutive_timeouts >= MAX_CONSECUTIVE_TIMEOUTS {
+                    return self.halt(format!(
+                        "kiro-cli failed: {why} ({} times in a row)",
+                        self.consecutive_timeouts
+                    ));
+                }
+                log::warn!(
+                    "kiro-cli {why} with no output ({}/{MAX_CONSECUTIVE_TIMEOUTS}); will retry on the next poll",
+                    self.consecutive_timeouts
+                );
+                return PollOutcome::Unavailable(format!(
+                    "kiro-cli {why}; retrying on the next check"
+                ));
+            }
         };
+        self.consecutive_timeouts = 0;
         match parse_usage(&text) {
             Ok(reading) => PollOutcome::Reading(reading),
             Err(e) => {
@@ -286,11 +360,53 @@ mod tests {
     }
 
     #[test]
-    fn timeouts_and_failures_halt_too() {
-        let (mut p, calls) = poller(vec![Err(SourceError::Failed("timed out after 30s".into()))]);
+    fn failures_halt_too() {
+        let (mut p, calls) = poller(vec![Err(SourceError::Failed("exited with 1".into()))]);
         assert!(matches!(p.poll(), PollOutcome::Halted(_)));
         assert!(matches!(p.poll(), PollOutcome::Halted(_)));
         assert_eq!(calls.get(), 1);
+    }
+
+    #[test]
+    fn a_silent_timeout_is_retried_not_halted() {
+        // A stall after sleep/wake: one bad poll, then the CLI is fine again.
+        let (mut p, calls) = poller(vec![
+            Err(SourceError::TimedOut("timed out after 30s".into())),
+            Ok(PRO_PLUS.to_string()),
+        ]);
+        assert!(matches!(p.poll(), PollOutcome::Unavailable(_)));
+        assert!(matches!(p.poll(), PollOutcome::Reading(_)));
+        assert_eq!(calls.get(), 2);
+    }
+
+    #[test]
+    fn repeated_silent_timeouts_halt() {
+        let (mut p, calls) = poller(vec![Err(SourceError::TimedOut(
+            "timed out after 30s".into(),
+        ))]);
+        for _ in 0..MAX_CONSECUTIVE_TIMEOUTS - 1 {
+            assert!(matches!(p.poll(), PollOutcome::Unavailable(_)));
+        }
+        assert!(matches!(p.poll(), PollOutcome::Halted(_)));
+        assert!(matches!(p.poll(), PollOutcome::Halted(_)));
+        assert_eq!(
+            calls.get(),
+            MAX_CONSECUTIVE_TIMEOUTS,
+            "no CLI calls once halted"
+        );
+    }
+
+    #[test]
+    fn a_success_resets_the_timeout_count() {
+        let t = || Err(SourceError::TimedOut("timed out after 30s".into()));
+        let (mut p, _) = poller(vec![t(), t(), Ok(PRO_PLUS.to_string()), t(), t()]);
+        for _ in 0..2 {
+            assert!(matches!(p.poll(), PollOutcome::Unavailable(_)));
+        }
+        assert!(matches!(p.poll(), PollOutcome::Reading(_)));
+        for _ in 0..2 {
+            assert!(matches!(p.poll(), PollOutcome::Unavailable(_)));
+        }
     }
 
     #[test]
@@ -369,8 +485,18 @@ printf 'Estimated Usage | resets on 2026-12-01 | KIRO PRO+\nCredits (10 of 2000 
             src.timeout = Duration::from_millis(300);
             let started = Instant::now();
             let err = src.read().unwrap_err();
-            assert!(matches!(err, SourceError::Failed(m) if m.contains("timed out")));
+            assert!(matches!(err, SourceError::TimedOut(m) if m.contains("timed out")));
             assert!(started.elapsed() < Duration::from_secs(5));
+        }
+
+        #[test]
+        fn a_timeout_that_already_printed_is_a_failure() {
+            let _guard = serial();
+            let path = script("hang-output", "echo thinking...; exec sleep 30");
+            let mut src = CliSource::new(path);
+            src.timeout = Duration::from_millis(500);
+            let err = src.read().unwrap_err();
+            assert!(matches!(err, SourceError::Failed(m) if m.contains("timed out")));
         }
     }
 }

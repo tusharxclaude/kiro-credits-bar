@@ -11,3 +11,6 @@
 
 # Local data the app may write when run from the repo
 *.corrupt
+
+# graphify knowledge graph output
+/graphify-out/

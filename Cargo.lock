@@ -1987,7 +1987,7 @@ dependencies = [
 
 [[package]]
 name = "kcb-app"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "chrono",
  "kcb-core",
@@ -2003,7 +2003,7 @@ dependencies = [
 
 [[package]]
 name = "kcb-core"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "chrono",
  "log",
